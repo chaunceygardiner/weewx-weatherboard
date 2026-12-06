@@ -148,12 +148,18 @@
     return s.age + (performance.now() - s.at) / 1000 < s.maxAge ? s.value : null;
   }
 
-  // The tap that restarts an expired page (board.inc's listener, which
-  // runs first) fetches the sidecars at once too, rather than leaving them
-  // dashes until the next refresh.
-  var inoutLastKind = null;
+  // The tap that restarts an expired page fetches the sidecars at once
+  // too, rather than leaving them dashes until the next refresh.  Whether
+  // the page WAS expired is read before board.inc's click listener
+  // restarts it -- this one runs in the capture phase, on window, ahead of
+  // it -- not from what was last painted, since the restart repaints.
+  var inoutTapRestarts = false;
+  window.addEventListener('click', function () {
+    inoutTapRestarts = pageTimedOut;
+  }, true);
   document.addEventListener('click', function () {
-    if (inoutLastKind === 'expired') {
+    if (inoutTapRestarts && !pageTimedOut) {
+      inoutTapRestarts = false;
       pollSidecars();
     }
   });
@@ -206,7 +212,6 @@
     inoutColored('ro-co2', SIDECARS.inCO2, 0);
     inoutColored('ro-iaq', SIDECARS.inAQI, 0);
     if (WB.show.aqi) { roAqi('ro-aqi', r, val('current.pm2_5_aqi.formatted')); }
-    inoutLastKind = status.kind;
     roDate('ro-date', r, fresh);
     roStatus(status);
   }

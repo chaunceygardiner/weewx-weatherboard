@@ -77,9 +77,16 @@ The three numeric settings — `refresh_rate`, `expiration_time` and
 Anything that is not a number greater than zero, an empty value included,
 falls back to that setting's default rather than stopping the board.
 `refresh_rate` is also never armed faster than once a second, whatever
-fraction is set.  `refresh_rate` and `expiration_time` have an upper limit
-as well, because they are handed to browser timers and a timer keeps its
-delay in a signed 32-bit integer: a value whose milliseconds exceed
+fraction is set, and on a station whose loop the board has learned it is
+rounded to a whole number of loop periods, one at the least: 2 on a
+station that emits a record every two seconds shows every record, 5 shows
+every third.  The board does fetch every quarter second for about ten
+seconds while it learns the station, and again after any fetch that comes
+before the write, so a server that limits `loop-data.txt` to one request
+a second will refuse some fetches.  `refresh_rate` and `expiration_time`
+have an upper limit as well, because they are handed to browser timers and
+a timer keeps its delay in a signed 32-bit integer: a value whose
+milliseconds exceed
 2147483647 — about 596 hours for `expiration_time`, 24 days for
 `refresh_rate` — would wrap to an arbitrary shorter delay, so it is
 clamped to that ceiling instead.  `max_age` has no such limit; it is

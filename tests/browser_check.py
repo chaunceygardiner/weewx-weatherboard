@@ -46,6 +46,12 @@ What it holds the boards to:
     the readout board fills the screen's height up to a 4:3 screen's, and
     on a taller one stops there, in the middle, everyday readings still
     at full size
+  - the poll: each board learns the station's loop period and when its
+    writes land, then fetches every record just after it is written and
+    skips none; a station it cannot learn gets the plain poll; and through
+    expiry, a hidden page, the back-forward cache, a lost callback, a
+    clock step and a sleep it keeps exactly one fetch in flight or one
+    timer pending, never both and never neither
 
 Run with a Python that has Playwright, Cheetah and configobj, and
 Chromium in Playwright's browser cache -- tools/pwenv, which is not
@@ -1268,6 +1274,554 @@ def check_resize_coalesced(browser):
     return failures
 
 
+# ---------------------------------------------------------------------------
+# The poll's schedule: learned from the station's writes, kept through every
+# event a page meets.
+
+# How long after its stamp each record is written, in ms: 120 writes in a
+# row from an hour on an Advantage console, the slowest of the hour (2557)
+# among them, used in turn.
+WRITE_DELAYS = [488, 432, 1143, 1088, 904, 565, 1117, 1112, 1147, 625, 1152, 1159, 565, 693, 860,
+                1200, 798, 614, 1262, 885, 1112, 495, 1094, 589, 868, 889, 999, 798, 1317, 891,
+                841, 1096, 1470, 1039, 553, 1345, 1498, 1090, 601, 872, 2557, 1389, 654, 1230, 757,
+                634, 552, 1302, 537, 697, 723, 546, 570, 553, 612, 621, 546, 622, 634, 620,
+                619, 1317, 694, 482, 674, 713, 686, 560, 724, 765, 726, 728, 778, 765, 799,
+                791, 1608, 802, 545, 857, 590, 842, 824, 886, 491, 872, 910, 556, 928, 544,
+                918, 500, 1158, 820, 867, 670, 990, 755, 990, 698, 604, 597, 1029, 779, 824,
+                472, 1122, 1490, 1151, 864, 1006, 555, 1119, 1443, 847, 812, 1198, 1167, 749, 870]
+
+# The page's clock at load: 800 ms after an even-second stamp, a phase at
+# which a fixed two-second poll skips about one record in four of these.
+POLL_T0 = 1790000000800
+
+# Run before the page's own scripts.  XMLHttpRequest is wrapped so the
+# test sees the page's side of every loop-data.txt fetch: each send
+# carries the page's performance.now() in a header (the station is dated
+# by it, so a step of the wall clock moves the tablet and not the
+# station), and the wrapper counts requests from send to their own
+# loadend.  It can throw from one send, or withhold one request's events
+# from the page (a lost callback) and deliver them later.  document.hidden
+# is the test's to set.
+POLL_WRAP = r"""(() => {
+  const P = window.__poll = {inFlight: 0, maxInFlight: 0, sends: [], hidden: false,
+                             withhold: false, held: [], throwNext: false};
+  Object.defineProperty(Document.prototype, 'hidden', {configurable: true, get() { return P.hidden; }});
+  Object.defineProperty(Document.prototype, 'visibilityState', {configurable: true,
+    get() { return P.hidden ? 'hidden' : 'visible'; }});
+  const X = window.XMLHttpRequest;
+  class W extends X {
+    open(m, u, a) { this.__loop = String(u).indexOf('loop-data.txt') >= 0; return super.open(m, u, a !== false); }
+    send(b) {
+      if (!this.__loop) return super.send(b);
+      if (P.throwNext) { P.throwNext = false; throw new Error('the test: this send throws'); }
+      const t = performance.now();
+      this.setRequestHeader('X-Sent', String(t));
+      P.sends.push(t);
+      P.inFlight++;
+      P.maxInFlight = Math.max(P.maxInFlight, P.inFlight);
+      let done = false;
+      this.addEventListener('loadend', () => { if (!done) { done = true; P.inFlight--; } });
+      if (P.withhold) {
+        P.withhold = false;
+        P.held.push({xhr: this, load: this.onload, loadend: this.onloadend});
+        this.onload = this.onerror = this.ontimeout = this.onloadend = null;
+      }
+      return super.send(b);
+    }
+  }
+  window.XMLHttpRequest = W;
+  P.deliver = () => { const w = P.held.shift(); w.load.call(w.xhr); w.loadend.call(w.xhr); };
+})();"""
+
+POLL_STATE = """() => ({tick: performance.now(), wall: Date.now(), started: started, expired: pageTimedOut,
+  state: poll.state, suspended: poll.suspended, K: poll.K, due: poll.due, step: poll.step,
+  freeWait: poll.freeWait, counts: Object.assign({}, poll.counts),
+  cur: cur !== null, timer: timer !== null, timerMono: timerMono, timerAt: timerAt,
+  inFlight: __poll.inFlight, maxInFlight: __poll.maxInFlight, sends: __poll.sends.length,
+  withheld: __poll.held.length})"""
+
+
+class PollRig:
+    """The readout board at refresh_rate 2 under a PAUSED fake clock, against
+    a station the test runs: a record every two seconds on the even second,
+    each written WRITE_DELAYS after its stamp.  The clock is installed and
+    paused before the page loads, and moved only by run(): to the page's
+    next fetch timer, or at most cap ms, so each answer is handled on the
+    tick its fetch was sent (run_for handles an answer only at the end of
+    its window).  After every move the chain's invariant is checked: while
+    the page is started and not expired, exactly one of a fetch in flight
+    or the fetch timer."""
+    def __init__(self, browser, overrides=None, query='?page_update_pwd=testpwd', init=''):
+        extras = {'refresh_rate': '2'}
+        extras.update(overrides or {})
+        self.server = Server(ct.render('index.html.tmpl', analytics=False, overrides=extras))
+        self.mode = 'ok'          # or 'abort', or 'hold' (the route keeps the request open)
+        self.held = []
+        self.served = []          # (station time, stamp) of each answer, in ms
+        self.offset = 0           # the station's time less the page's ticks' origin
+        self.stopped = None       # no record is written stamped after this
+        self.shift = 0            # the console's clock set back this far: stamps sent less it
+        self.broken = []
+        self.base = None          # the page's wall clock less its ticks, read after load
+        self.page = new_page(browser, viewport={'width': 1280, 'height': 800})
+        self.page.add_init_script(POLL_WRAP + init)
+        self.page.route('**/*', self.handle)
+        # Playwright's Python clock takes seconds.
+        self.page.clock.install(time=POLL_T0 / 1000)
+        self.page.clock.pause_at(POLL_T0 / 1000)
+        self.page.goto('http://board.test/board.html' + query, wait_until='domcontentloaded')
+        # The paused clock still runs startUpdating's 0 ms timer while the
+        # page loads, so its fetch can arrive before the clock is read: it
+        # waits in held until then.
+        self.base = self.page.evaluate('Date.now() - performance.now()')
+        self.release()
+        self.st = self.read()
+        OPEN_RIGS.append(self)
+
+    def latest(self, t):
+        """The newest record written by station time t."""
+        k = int(t // 2000)
+        if self.stopped is not None:
+            k = min(k, self.stopped // 2000)
+        for j in range(k, k - 4, -1):
+            stamp = j * 2000
+            if self.stopped is not None and stamp > self.stopped:
+                continue
+            if stamp + WRITE_DELAYS[j % len(WRITE_DELAYS)] <= t:
+                return stamp
+        return (k - 4) * 2000
+
+    def handle(self, route, request):
+        if not request.url.split('?')[0].endswith('/loop-data.txt'):
+            return self.server.handle(route, request)
+        t = float(request.headers['x-sent']) + self.offset
+        if self.base is None:
+            self.held.append((route, t))
+            return
+        t += self.base
+        if self.mode == 'abort':
+            return route.abort()
+        if self.mode == 'hold':
+            self.held.append((route, t))
+            return
+        self.answer(route, t)
+
+    def answer(self, route, t):
+        stamp = self.latest(t)
+        self.served.append((t, stamp))
+        body = {ct.REPORT_NAME: entry(**{STAMP: (stamp - self.shift) // 1000})}
+        route.fulfill(body=json.dumps(body), headers={'Date': email.utils.formatdate(t / 1000, usegmt=True),
+                                                       'Content-Type': 'application/json'})
+
+    def release(self):
+        while self.held:
+            route, t = self.held.pop(0)
+            if t < POLL_T0 / 2:
+                t += self.base        # held before the page's clock was read
+            try:
+                self.answer(route, t)
+            except Exception:
+                pass                # its request was aborted: nothing to answer
+
+    def read(self):
+        """The page's state, once every request the route has answered has
+        reached the page."""
+        for _ in range(1500):
+            st = self.page.evaluate(POLL_STATE)
+            if st['inFlight'] <= len(self.held):
+                return st
+            time.sleep(0.002)
+        raise AssertionError('an answered request never reached the page')
+
+    def check(self, st):
+        if st['started'] and not st['expired'] and int(st['cur']) + int(st['timer']) != 1:
+            self.broken.append('at %.0f ms, %s' % (st['tick'], 'a fetch in flight AND a timer'
+                                                   if st['cur'] else 'neither a fetch nor a timer'))
+
+    def run(self, ms, until=None, cap=500):
+        """Move the page's clock ms, stopping early once until (javascript)
+        holds; the state after."""
+        st = self.read()
+        end = st['tick'] + ms
+        while st['tick'] < end and not (until and self.page.evaluate(until)):
+            d = end - st['tick']
+            if st['timer']:
+                d = min(d, max(0, st['timerMono'] - st['tick']))
+            self.page.clock.run_for(max(1, int(min(d, cap) + 0.999)))
+            st = self.read()
+            self.check(st)
+        self.st = st
+        return st
+
+    def kick(self, js):
+        """An outside event, then the state after it."""
+        self.page.evaluate(js)
+        st = self.read()
+        self.check(st)
+        return st
+
+    def step_clock(self, ms):
+        """The tablet's wall clock stepped by ms; its ticks, and the station,
+        do not move."""
+        self.page.clock.set_system_time((self.page.evaluate('Date.now()') + ms) / 1000)
+
+    def skipped(self, lo, hi):
+        """Records stamped from lo to hi that no answer showed."""
+        shown = set(s for t, s in self.served)
+        return [s for s in range(int(lo // 2000) * 2000 + 2000, int(hi), 2000)
+                if s not in shown and (self.stopped is None or s <= self.stopped)]
+
+    def close(self):
+        if self in OPEN_RIGS:
+            OPEN_RIGS.remove(self)
+        self.release()
+        self.page.close()
+
+
+SYNCED = "poll.state === 'sync'"
+OPEN_RIGS = []
+
+
+def poll_scenario(failures, name, fn):
+    """One scenario of a poll check: an error in it is its own failure, and
+    any page it left open is closed, so the next scenario still runs."""
+    try:
+        fn()
+    except Exception as e:
+        failures.append('%s: %s: %s' % (name, type(e).__name__, str(e).split('\n')[0]))
+    while OPEN_RIGS:
+        OPEN_RIGS.pop().close()
+
+
+VISIBLE = "__poll.hidden = false; document.dispatchEvent(new Event('visibilitychange'))"
+
+
+def synced_rig(browser, settle=0, **kw):
+    """A rig that has learned the station, and run settle ms more."""
+    r = PollRig(browser, **kw)
+    st = r.run(15000, until=SYNCED)
+    if st['state'] != 'sync':
+        raise AssertionError('not synced 15 s after load: %s' % st['state'])
+    if settle:
+        r.run(settle)
+    return r
+
+
+def check_poll_schedule(browser):
+    """The board learns the station's period and when its writes land, then
+    fetches each record just after it is written: none is skipped across
+    two minutes that include the hour's slowest write, at a phase where the
+    old fixed poll skips one in four.  A stopped station drops it back to
+    learning and then to the old poll; a clock stepped back 1.9 s costs one
+    record, once; a step forward of 5 s or back of an hour relearns and
+    skips nothing; a network outage fires no guard; a tablet that sleeps
+    with performance.now() stopped picks up where it was, K unmoved; and a
+    console whose clock is set back an hour costs one relearn, not a loop
+    of them."""
+    failures = []
+
+    def steady():
+        r = PollRig(browser)
+        st = r.run(15000, until=SYNCED)
+        if st['state'] != 'sync':
+            failures.append('not synced 15 s after load: %s' % st['state'])
+        t0, sends0 = st['tick'], st['sends']
+        st = r.run(120000)
+        lo, hi = r.served[0][1], r.latest(r.base + st['tick']) - 4000
+        miss = r.skipped(lo, hi)
+        if miss:
+            failures.append('%d of %d records skipped, the first stamped %d s after load'
+                            % (len(miss), (hi - lo) // 2000, (miss[0] - POLL_T0) // 1000))
+        rate = (st['sends'] - sends0) * 60000 / (st['tick'] - t0)
+        if not 30 <= rate <= 40:
+            failures.append('%.1f requests a minute once synced' % rate)
+        if st['counts']['g1'] or st['counts']['g2'] or st['counts']['free']:
+            failures.append('a guard fired on a steady station: %s' % st['counts'])
+        if st['maxInFlight'] != 1:
+            failures.append('%d requests in flight at once' % st['maxInFlight'])
+        failures.extend(r.broken)
+    poll_scenario(failures, 'a steady station', steady)
+
+    def stopped():
+        r = synced_rig(browser)
+        r.stopped = r.latest(r.base + r.st['tick'])
+        st = r.run(40000, until="poll.state === 'free'")
+        if st['counts']['g1'] != 1 or st['state'] != 'free':
+            failures.append('a stopped station: %s, %s, not G1 then FREE' % (st['state'], st['counts']))
+        n = st['sends']
+        st = r.run(10000)
+        if not 4 <= st['sends'] - n <= 6:
+            failures.append('FREE sent %d requests in 10 s, not one every two seconds' % (st['sends'] - n))
+        failures.extend(r.broken)
+    poll_scenario(failures, 'a stopped station', stopped)
+
+    # Back 1.9 s: past what the rig's K (about 0.8 s) absorbs and short of
+    # the two steps G2 needs, so the late rule's single lost record.
+    # Forward 5 s and back an hour: one guard, a relearn, nothing lost.
+    def stepped(jump):
+        r = synced_rig(browser, 20000)
+        lo, c0 = r.latest(r.base + r.st['tick']), r.st['counts']
+        r.step_clock(jump)
+        st = r.run(40000)
+        miss = r.skipped(lo, r.latest(r.base + st['tick']) - 4000)
+        c = st['counts']
+        guards = c['g1'] + c['g2'] - c0['g1'] - c0['g2']
+        if jump == -1900 and (len(miss) != 1 or c['late'] != 1 or guards):
+            failures.append('the clock stepped back 1.9 s: %d skipped, %s; want one, by the late rule'
+                            % (len(miss), c))
+        if jump != -1900 and (miss or guards != 1 or st['state'] != 'sync'):
+            failures.append('the clock stepped %+d s: %d skipped, %s, %s; want one guard, a relearn,'
+                            ' none skipped' % (jump // 1000, len(miss), c, st['state']))
+        failures.extend(r.broken)
+    for jump in (-1900, 5000, -3600000):
+        poll_scenario(failures, 'the clock stepped %+d ms' % jump, lambda: stepped(jump))
+
+    def outage():
+        r = synced_rig(browser, 20000)
+        c0 = r.st['counts']
+        r.mode = 'abort'
+        r.run(5000)
+        r.mode = 'ok'
+        back = r.latest(r.base + r.st['tick'])
+        st = r.run(30000)
+        c = st['counts']
+        if (c['g1'], c['g2'], c['late']) != (c0['g1'], c0['g2'], c0['late']) or st['state'] != 'sync':
+            failures.append('a 5 s outage: %s -> %s, %s' % (c0, c, st['state']))
+        miss = r.skipped(back + 2000, r.latest(r.base + st['tick']) - 4000)
+        if miss:
+            failures.append('after the outage, %d records skipped' % len(miss))
+        failures.extend(r.broken)
+    poll_scenario(failures, 'a 5 s outage', outage)
+
+    # Ten minutes asleep with performance.now() stopped: the wall clock and
+    # the station move on, the page's ticks do not.
+    def sleep():
+        r = synced_rig(browser, 20000)
+        c0, k0 = r.st['counts'], r.st['K']
+        r.step_clock(600000)
+        r.offset += 600000
+        back = r.latest(r.base + r.st['tick'] + r.offset)
+        st = r.run(30000)
+        c = st['counts']
+        if (c['late'], c['g1'], c['g2']) != (c0['late'], c0['g1'], c0['g2']) or abs(st['K'] - k0) > 400:
+            failures.append('a ten-minute sleep: %s -> %s, K %d -> %d' % (c0, c, k0, st['K']))
+        miss = r.skipped(back, r.latest(r.base + st['tick'] + r.offset) - 4000)
+        if miss:
+            failures.append('after the sleep, %d records skipped' % len(miss))
+        failures.extend(r.broken)
+    poll_scenario(failures, 'a ten-minute sleep', sleep)
+
+    # The console's clock set back an hour (a reset by hand, or another
+    # console): its stamps drop an hour and go on from there.  A stall, one
+    # relearn, and the schedule follows the new stamps -- not a loop of
+    # relearns, each planning from the old, newer stamp.
+    def set_back():
+        r = synced_rig(browser, 20000)
+        c0 = r.st['counts']
+        r.shift = 3600000
+        st = r.run(30000)
+        n, t0 = st['sends'], st['tick']
+        st = r.run(30000)
+        c = st['counts']
+        rate = (st['sends'] - n) * 60000 / (st['tick'] - t0)
+        if c['learn'] - c0['learn'] != 1 or st['state'] != 'sync' or rate > 40:
+            failures.append('the console set back an hour: %s -> %s, %s, %.1f requests a minute after'
+                            % (c0, c, st['state'], rate))
+        failures.extend(r.broken)
+    poll_scenario(failures, "the console's clock set back an hour", set_back)
+    return failures
+
+
+def check_poll_lifecycle(browser):
+    """The chain -- one fetch in flight or one timer pending, never both,
+    never neither -- through every event a page meets: expiry with a fetch
+    in flight and the tap after it, a tap before the due, kicks that must
+    not fetch and kicks that must, a hidden page (learning waits for it to
+    be shown, and counts no failure), a prerendered start, a page back from
+    the back-forward cache, a lost callback whose answer turns up late, and
+    a send that throws."""
+    failures = []
+
+    # Expiry (0.008 h, about 29 s) with a fetch held open: its answer,
+    # arriving after, arms nothing, and nothing is fetched while expired,
+    # visibilitychange or not; a tap starts it again.  The next expiry,
+    # tapped at once and before the due: the chain goes on at the due, not
+    # with a fetch now.
+    def expiry():
+        r = PollRig(browser, overrides={'expiration_time': '0.008'}, query='')
+        r.run(27000)
+        r.mode = 'hold'
+        st = r.run(5000, until='pageTimedOut')
+        if not st['expired'] or not r.held:
+            failures.append('expiry did not land with a fetch held (%s, %d held)' % (st['expired'], len(r.held)))
+        r.mode = 'ok'
+        r.release()
+        st = r.read()
+        if st['timer'] or st['cur']:
+            failures.append('an answer after expiry armed the chain (timer %s, fetch %s)'
+                            % (st['timer'], st['cur']))
+        n = st['sends']
+        r.kick(VISIBLE)
+        st = r.run(5000)
+        if st['sends'] != n:
+            failures.append('an expired page fetched %d times' % (st['sends'] - n))
+        r.page.mouse.click(300, 300)
+        st = r.run(15000)
+        if st['sends'] == n or st['state'] != 'sync' or st['expired']:
+            failures.append('after the tap: %d fetches, %s' % (st['sends'] - n, st['state']))
+        st = r.run(40000, until='pageTimedOut')
+        if not st['expired'] or st['state'] != 'sync':
+            failures.append('the second expiry: %s, %s' % (st['expired'], st['state']))
+        elif st['due'] <= st['wall']:
+            failures.append('the second expiry came after the due: this checks nothing')
+        else:
+            r.page.mouse.click(300, 300)
+            st = r.read()
+            if not st['timer'] or abs(st['timerAt'] - st['due']) > 1:
+                failures.append('a tap before the due armed %s ms from now, not the due (%d)'
+                                % (st['timerAt'] - st['wall'] if st['timer'] else 'nothing',
+                                   st['due'] - st['wall']))
+        failures.extend(r.broken)
+    poll_scenario(failures, 'expiry', expiry)
+
+    # Kicks.  With a fetch in flight, or a timer for a due still ahead: no
+    # fetch.  With the timer's time passed by the wall clock: one at once.
+    def kicks():
+        r = synced_rig(browser)
+        r.mode = 'hold'
+        r.run(3000, until='cur !== null')
+        n = r.read()['sends']
+        r.kick(VISIBLE)
+        st = r.run(1)
+        if st['sends'] != n:
+            failures.append('a kick with a fetch in flight sent another')
+        r.mode = 'ok'
+        r.release()
+        st = r.run(3000, until='timer !== null && timerAt > Date.now() + 300')
+        n, at = st['sends'], st['timerAt']
+        st = r.kick(VISIBLE)
+        if st['sends'] != n or st['timerAt'] != at:
+            failures.append('a kick before the due moved the timer or fetched')
+        r.step_clock(2600)
+        r.kick(VISIBLE)
+        st = r.run(1)
+        if st['sends'] != n + 1:
+            failures.append('a kick with the timer overdue by the wall clock sent %d, not one'
+                            % (st['sends'] - n))
+        failures.extend(r.broken)
+    poll_scenario(failures, 'kicks', kicks)
+
+    # A station that never moves: LEARN, then FREE, where a kick fetches at
+    # once.
+    def never_moves():
+        r = PollRig(browser)
+        r.stopped = POLL_T0 - 10000
+        st = r.run(30000, until="poll.state === 'free'")
+        if st['state'] != 'free':
+            failures.append('a station that never moves: %s, not FREE' % st['state'])
+        st = r.run(500)
+        n = st['sends']
+        r.kick(VISIBLE)
+        st = r.run(1)
+        if st['sends'] != n + 1:
+            failures.append('a kick in FREE sent %d, not one' % (st['sends'] - n))
+        failures.extend(r.broken)
+    poll_scenario(failures, 'a station that never moves', never_moves)
+
+    # Hidden from the start, as a prerendered page is, with a pageshow
+    # (which kicks) sent before startUpdating: no second request as the
+    # page loads; learning waits, counting no failure, until the page is shown.
+    def hidden():
+        r = PollRig(browser, init="__poll.hidden = true; document.addEventListener('DOMContentLoaded',"
+                                  " () => window.dispatchEvent(new PageTransitionEvent('pageshow')));")
+        # startUpdating's own fetch, on its 0 ms timer, may or may not have
+        # gone yet: never two.
+        n = r.read()['sends']
+        if n > 1:
+            failures.append('%d requests as the page loaded, not startUpdating\'s one' % n)
+        st = r.run(30000)
+        if st['state'] != 'learn' or not st['suspended'] or st['counts']['free'] or st['freeWait'] != 60000:
+            failures.append('hidden for 30 s: %s, suspended %s, %s, FREE wait %d'
+                            % (st['state'], st['suspended'], st['counts'], st['freeWait']))
+        n = st['sends']
+        st = r.run(10000)
+        if not 4 <= st['sends'] - n <= 6:
+            failures.append('hidden, %d requests in 10 s, not one every two seconds' % (st['sends'] - n))
+        r.kick(VISIBLE)
+        st = r.run(15000, until=SYNCED)
+        if st['state'] != 'sync':
+            failures.append('shown, it did not sync in 15 s: %s' % st['state'])
+        if st['maxInFlight'] != 1:
+            failures.append('%d requests in flight at once' % st['maxInFlight'])
+        failures.extend(r.broken)
+    poll_scenario(failures, 'a hidden page', hidden)
+
+    # Back from the back-forward cache with a fetch in flight: it is
+    # abandoned and replaced, and its answer, released after, is ignored.
+    def pageshow():
+        r = synced_rig(browser)
+        r.mode = 'hold'
+        r.run(3000, until='cur !== null')
+        n = r.read()['sends']
+        r.mode = 'ok'
+        r.kick("window.dispatchEvent(new PageTransitionEvent('pageshow', {persisted: true}))")
+        st = r.run(1)
+        if st['sends'] != n + 1:
+            failures.append('pageshow from the cache sent %d, not one' % (st['sends'] - n))
+        r.release()
+        st = r.run(10000)
+        if st['maxInFlight'] != 1 or st['state'] != 'sync':
+            failures.append('after pageshow: %d in flight at once, %s' % (st['maxInFlight'], st['state']))
+        failures.extend(r.broken)
+    poll_scenario(failures, 'pageshow from the cache', pageshow)
+
+    # A lost callback: one request's events never reach the page.  The
+    # heartbeat abandons it 3.6 to 5.6 s after its send and the chain goes
+    # on.  Then the replacement is held open and the lost answer delivered:
+    # it is ignored, and no second request goes out in the 3 s after: long
+    # enough for any timer a stray chain set (the next due still ahead, at
+    # most a step) to fire, and short of the 3.6 s after which the
+    # heartbeat rightly abandons the held replacement too.  (Short in real
+    # time as well, against its real 1800 ms timeout.)
+    def lost():
+        r = synced_rig(browser)
+        r.page.evaluate('__poll.withhold = true')
+        r.run(3000, until='__poll.held.length === 1')
+        t0 = r.page.evaluate('__poll.sends[__poll.sends.length - 1]')
+        n = r.read()['sends']
+        r.mode = 'hold'
+        r.run(8000, until='__poll.sends.length > %d' % n)
+        t1 = r.page.evaluate('__poll.sends[__poll.sends.length - 1]')
+        if t1 == t0:
+            failures.append('a lost callback was never replaced')
+        elif not 3600 < t1 - t0 <= 5601:
+            failures.append('a lost callback was replaced %.0f ms after its send, not 3.6 to 5.6 s' % (t1 - t0))
+        n = r.read()['sends']
+        r.page.evaluate('__poll.deliver()')
+        st = r.run(3000)
+        if st['sends'] != n or st['maxInFlight'] != 1:
+            failures.append('the lost answer, delivered late, set off %d more requests (%d in flight at once)'
+                            % (st['sends'] - n, st['maxInFlight']))
+        r.mode = 'ok'
+        r.release()
+        st = r.run(10000)
+        if st['state'] != 'sync':
+            failures.append('after the lost callback: %s' % st['state'])
+        failures.extend(r.broken)
+    poll_scenario(failures, 'a lost callback', lost)
+
+    def throws():
+        r = synced_rig(browser)
+        n = r.read()['sends']
+        r.page.evaluate('__poll.throwNext = true')
+        st = r.run(10000)
+        if st['sends'] - n < 3 or st['state'] != 'sync':
+            failures.append('after a send that threw: %d requests in 10 s, %s' % (st['sends'] - n, st['state']))
+        failures.extend(r.broken)
+    poll_scenario(failures, 'a send that throws', throws)
+    return failures
+
+
 def main():
     start = time.time()
     ok = True
@@ -1295,7 +1849,11 @@ def main():
                          ('a long title is cut short, and moves nothing off the screen', check_long_title),
                          ('a painter that throws is seen, and nothing paints before the page is read',
                           check_errors_reach_the_browser),
-                         ('a burst of resizes refits each board twice, not at every one', check_resize_coalesced)):
+                         ('a burst of resizes refits each board twice, not at every one', check_resize_coalesced),
+                         ('the poll learns the station and fetches each record just after its write',
+                          check_poll_schedule),
+                         ('the poll\'s chain holds through expiry, kicks, hiding, the cache, a lost callback',
+                          check_poll_lifecycle)):
             t0 = time.time()
             del PAGE_ERRORS[:]
             try:

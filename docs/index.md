@@ -63,10 +63,13 @@ them, and the board closes up around what is missing:
 
 The pages themselves are ordinary WeeWX output: CheetahGenerator writes
 them once per archive interval.  The *readings* do not wait for that.
-Javascript in each page polls the `loop-data.txt` file written by
+Javascript in each page reads the `loop-data.txt` file written by
 [weewx-loopdata](https://github.com/chaunceygardiner/weewx-loopdata)
-— by default every two seconds, which is about as often as a typical
-station emits a loop packet — and rewrites the numbers in place.
+and rewrites the numbers in place.  It learns when the station's records
+are written and fetches each one just after it lands, asking again a
+quarter second later if it is early, so no record is skipped.  A station
+whose records do not come at a steady rate is fetched every
+`refresh_rate` seconds, two by default.
 
 That makes LoopData a hard requirement rather than a nicety: the board
 displays what LoopData puts in that file.  The skin declares the fields it

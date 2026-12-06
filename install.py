@@ -153,9 +153,12 @@ CONFIG = """
             # URL stops polling.  It then says so where the clock was, and
             # a tap starts it again.
             #expiration_time = 4
-            # Seconds between polls.  A good choice is the rate at which
-            # your station's driver emits loop packets.  Never armed faster
-            # than once a second, whatever is set.
+            # About how often, in seconds, a new reading shows.  The board
+            # learns when your station's loop data is written and fetches
+            # each record just after it lands, rounding this to a whole
+            # number of the station's loop periods.  On a station whose
+            # loop it cannot learn, it fetches every refresh_rate seconds,
+            # never faster than once a second.
             #refresh_rate = 2
             # The optional readings: auto shows one when the station's
             # current record carries it; true or false forces it.  Air

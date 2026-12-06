@@ -43,8 +43,8 @@ location unless you set your own:
   under it on the readout board
 
 The pages are generated once per archive interval, but the readings update
-continuously in the browser (every 2 seconds by default) from the
-loop-data.txt file written by the
+continuously in the browser, each loop record fetched just after it is
+written, from the loop-data.txt file written by the
 [weewx-loopdata](https://github.com/chaunceygardiner/weewx-loopdata)
 extension.  If the loop data goes stale or cannot be read, the readout
 board shows a dash for each digit, the split-flap board turns to question
@@ -173,8 +173,11 @@ any other WeeWX skin.
      the staleness check described below is weakened, because the `Date` header
      is not readable cross-origin unless that server also sends
      `Access-Control-Expose-Headers: Date`.
-   * `refresh_rate`: seconds between updates in the browser.  A good choice is
-     the rate at which your station's driver emits loop data.
+   * `refresh_rate`: about how often, in seconds, a new reading shows.
+     Default 2.  The board learns when LoopData writes and fetches each
+     record just after it lands, rounding this to a whole number of the
+     station's loop periods; where it cannot learn that, it fetches every
+     `refresh_rate` seconds.
    * `max_age`: seconds a loop record may be before the readings it feeds are
      shown as missing and the clock gives way to the data's age.  Default 10;
      raise it for a station that emits loop data slowly.
