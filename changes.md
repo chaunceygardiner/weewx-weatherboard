@@ -1,5 +1,13 @@
 # weewx-weatherboard change history
 
+## 5.4 (in progress)
+- The boards no longer skip a loop record now and then, which made the
+  clock jump.  They fetch each record just after LoopData writes it,
+  rather than every refresh_rate seconds; a station whose records do not
+  come at a steady rate is fetched every refresh_rate seconds, as before.
+- A page returning to the screen fetches at once if its next fetch is
+  overdue.
+
 ## 5.3 11/04/2026
 - Action required: restart WeeWX after upgrading.  The timestamp the
   boards age the data by is declared pinned to seconds, as

@@ -30,6 +30,14 @@ upgrade.  Customizations belong in the report's stanza in `weewx.conf`
 (`[[[Extras]]]`, `[[[Texts]]]` and `[[[Units]]]` entries survive
 upgrades); edits made directly to the shipped skin files do not.
 
+## Upgrading to 5.4
+
+Nothing needs changing or restarting; the pages take up the change at the
+next report.  The boards now fetch each loop record just after LoopData
+writes it, so none is skipped.  `refresh_rate` now means about how often a
+new reading shows; a value that matches your station's loop rate needs no
+change.
+
 ## Upgrading to 5.3
 
 **Restart WeeWX after upgrading.**  The timestamp the boards age the data

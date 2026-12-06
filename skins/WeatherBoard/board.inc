@@ -306,6 +306,11 @@
   // turn to dashes as the data it last had grows old.
   function expirePage() {
     pageTimedOut = true;
+    clearTimeout(timer);
+    timer = null;
+    if (poll.state === 'learn') {
+      suspendLearn();
+    }
     repaint();
   }
   function setPageExpirationTimer() {
@@ -325,7 +330,8 @@
     pageTimedOut = false;
     errorCode = null;
     setPageExpirationTimer();
-    updateCurrent();
+    repaint();
+    kick();
   });
 
   function markFailed(code) {
@@ -334,18 +340,306 @@
     repaint();
   }
 
-  function updateCurrent() {
-    if (pageTimedOut) {
-      repaint();
+  // THE POLL'S SCHEDULE.  The console stamps a loop record every period
+  // and loopdata writes each one some time after its stamp: half a second
+  // to two and a half on a busy station.  A poll at a fixed phase skips a
+  // record whenever one fetch lands just before a write and the next just
+  // after the one after it.  So the board learns the period P and an
+  // offset K, and fetches each record K after its stamp, by this tablet's
+  // clock: K takes in the tablet's clock error, the write's delay and the
+  // network, none of which the page can know apart.
+  //
+  //   LEARN  a fetch every R ms.  A newer stamp from a fetch sent within
+  //          R + 100 ms of the one before is a bracketed write; after
+  //          LEARN_N of them, P is the smallest gap between the stamps seen
+  //          (every gap a whole number of P), K is the smallest sent - stamp,
+  //          and the board goes to SYNC.  Not regular, or no LEARN_N within
+  //          LEARN_MAX: FREE.  A hidden page's timers are held to about one a
+  //          second, so no pair can bracket: while hidden or expired LEARN is
+  //          SUSPENDED, fetching as FREE does and counting nothing, and it
+  //          starts afresh when the page is shown again or the tap comes.
+  //   SYNC   the record the board expects is expect = newest + step; its
+  //          fetch, THE SCHEDULED FETCH, goes at due = expect + K.  Found
+  //          (a hit): K moves earlier by dHit, or, when the record found is
+  //          newer than expected, by the difference.  Not found (a repeat):
+  //          K moves later by dMiss, and the board asks again every R ms.
+  //          That settles with nine scheduled fetches in ten finding their
+  //          record.  Only the scheduled fetch moves K, and only when its
+  //          timer fired on time by both clocks.
+  //   FREE   the old poll, every refresh_rate seconds; LEARN again after
+  //          FREE_WAIT, doubled after each LEARN that fails.
+  //   G1     a repeat answered more than two steps past the due (a stopped
+  //          station, or the tablet's clock stepped forward): LEARN.
+  //   G2     a wait computed as more than two steps (the clock stepped
+  //          back), or a record arriving a step past its own due by a
+  //          chain of on-time answers (stepped forward): LEARN.
+  //
+  // THE CHAIN.  While the page is started and not expired there is
+  // exactly one of: a fetch in flight (cur) or the fetch timer pending
+  // (timer).  fire() is the only place a request is sent; an answer counts
+  // only if its fetch is still cur; restore() puts the chain back when a
+  // callback was lost; kick() does that and fetches now when a returning
+  // page's timer is overdue.  The heartbeat, the interval the old poll ran
+  // on, only repaints an expired page and calls restore().
+  var R = 250;                // ms between fetches while learning or retrying
+  var ON_TIME = 100;          // ms a timer may fire early or late and still count
+  var LEARN_N = 5;
+  var LEARN_MAX = 20000;
+  var FREE_WAIT = 60000;
+  var FREE_WAIT_MAX = 1800000;
+  var D_HIT = 10;             // K's steps: with D_MISS = 9 * D_HIT, nine in ten hit
+  var D_MISS = 90;
+  var FETCH_TIMEOUT = 1800;
+  var refreshMs = refresh_rate * 1000;
+  var freeMs = Math.max(refresh_rate, 1) * 1000;
+  var poll = {
+    state: 'learn', suspended: false, P: null, step: null, K: null,
+    newest: null, expect: null, due: null, clean: false,
+    burst: [], stamps: [], prev: null, learnStart: 0,
+    freeWait: FREE_WAIT, freeUntil: 0,
+    counts: { learn: 0, free: 0, hit: 0, miss: 0, late: 0, g1: 0, g2: 0 }
+  };
+  var cur = null;             // the fetch in flight
+  var timer = null;           // the fetch timer
+  var timerAt = 0;            // when it is set for, by the wall clock
+  var timerWall = 0, timerMono = 0, timerScheduled = false, timerRepair = false;
+
+  // newest is learned afresh from what the burst sees.  Were it kept, a
+  // stamp from before the station's clock was set back would put every due
+  // ahead of the station, and G2 would send the board back here again and
+  // again, for as long as the clock took to catch up.
+  function toLearn(mono) {
+    poll.state = 'learn';
+    poll.counts.learn++;
+    poll.suspended = document.hidden === true;
+    poll.newest = null;
+    clearBurst(mono);
+  }
+  function clearBurst(mono) {
+    poll.burst = [];
+    poll.stamps = [];
+    poll.prev = null;
+    poll.learnStart = mono;
+  }
+  function suspendLearn() {
+    poll.suspended = true;
+    clearBurst(performance.now());
+  }
+  function toFree(mono) {
+    poll.state = 'free';
+    poll.counts.free++;
+    poll.freeUntil = mono + poll.freeWait;
+    poll.freeWait = Math.min(poll.freeWait * 2, FREE_WAIT_MAX);
+  }
+  // Every SYNC path sends through here: a wait of more than two steps
+  // means the model is broken (G2).  A fetch is the scheduled one only if
+  // its due is still ahead.
+  function schedule(t, now, mono, scheduled) {
+    if (t - now > 2 * poll.step) {
+      poll.counts.g2++;
+      toLearn(mono);
+      return { at: now, scheduled: false };
+    }
+    return { at: Math.max(t, now), scheduled: scheduled && t > now };
+  }
+  function toSync(now, mono) {
+    poll.state = 'sync';
+    poll.freeWait = FREE_WAIT;
+    poll.expect = poll.newest + poll.step;
+    poll.due = poll.expect + poll.K;
+    poll.clean = true;
+    return schedule(poll.due, now, mono, true);
+  }
+  // The next send after f's answer: stamp is the record's stamp in ms, or
+  // null for any answer that gave none.
+  function nextFetch(f, stamp) {
+    var now = Date.now(), mono = performance.now();
+    var since = mono - f.sentMono;
+    if (poll.state === 'free') {
+      if (mono >= poll.freeUntil) {
+        toLearn(mono);
+        return { at: now, scheduled: false };
+      }
+      return { at: now + Math.max(0, freeMs - since), scheduled: false };
+    }
+    if (poll.state === 'learn') {
+      if (!poll.suspended && document.hidden === true) {
+        suspendLearn();
+      }
+      if (poll.suspended) {
+        return { at: now + Math.max(0, freeMs - since), scheduled: false };
+      }
+      if (stamp !== null) {
+        if (poll.newest === null || stamp > poll.newest) {
+          poll.newest = stamp;
+        }
+        if (poll.stamps.length === 0 || stamp > poll.stamps[poll.stamps.length - 1]) {
+          poll.stamps.push(stamp);
+        }
+        if (poll.prev !== null && stamp > poll.prev.stamp && f.sentMono - poll.prev.sentMono <= R + 100) {
+          poll.burst.push(f.sentWall - stamp);
+        }
+        poll.prev = { stamp: stamp, sentMono: f.sentMono };
+      } else {
+        poll.prev = null;               // an error breaks the pair
+      }
+      if (poll.burst.length >= LEARN_N) {
+        var P = Infinity, i, regular = true;
+        for (i = 1; i < poll.stamps.length; i++) {
+          P = Math.min(P, poll.stamps[i] - poll.stamps[i - 1]);
+        }
+        for (i = 1; i < poll.stamps.length; i++) {
+          if ((poll.stamps[i] - poll.stamps[i - 1]) % P !== 0) {
+            regular = false;
+          }
+        }
+        if (regular && P >= 1000 && P <= 60000) {
+          poll.P = P;
+          poll.step = P * Math.max(1, Math.round(refreshMs / P));
+          // The smallest: a K too early costs retries while the misses
+          // walk it up; a K too late skips records, and a slow write
+          // caught in the burst would start the schedule a period late.
+          poll.K = Math.min.apply(null, poll.burst);
+          return toSync(now, mono);
+        }
+        toFree(mono);
+        return { at: now + Math.max(0, freeMs - since), scheduled: false };
+      }
+      if (mono - poll.learnStart > LEARN_MAX) {
+        toFree(mono);
+        return { at: now + Math.max(0, freeMs - since), scheduled: false };
+      }
+      return { at: now + Math.max(0, R - since), scheduled: false };
+    }
+    // SYNC.  The chain for expect is clean while every fetch for it was
+    // answered, on time and sent by the schedule.
+    if (stamp === null || !f.onTime || f.repair) {
+      poll.clean = false;
+    }
+    if (stamp === null) {
+      // expect and due stand; the next due still ahead, counted.
+      var k = now >= poll.due ? Math.floor((now - poll.due) / poll.step) + 1 : 0;
+      return schedule(poll.due + k * poll.step, now, mono, false);
+    }
+    if (stamp >= poll.expect) {
+      if (f.scheduled && f.onTime) {
+        poll.counts.hit++;
+        if (stamp > poll.expect) {
+          // The schedule runs late by the difference.
+          poll.K -= stamp - poll.expect;
+          poll.counts.late++;
+        } else {
+          poll.K -= D_HIT;
+        }
+      } else if (poll.clean && now - (stamp + poll.K) > poll.step) {
+        // G2: a step past the record's own due, by a clean chain.
+        poll.counts.g2++;
+        toLearn(mono);
+        return { at: now, scheduled: false };
+      }
+      poll.newest = stamp;
+      poll.expect = stamp + poll.step;
+      poll.due = poll.expect + poll.K;
+      poll.clean = true;
+      return schedule(poll.due, now, mono, true);
+    }
+    if (f.scheduled && f.onTime) {
+      poll.K += D_MISS;
+      poll.counts.miss++;
+    }
+    if (now > poll.due + 2 * poll.step) {
+      // G1: still not written two steps past its due.
+      poll.counts.g1++;
+      toLearn(mono);
+      return { at: now, scheduled: false };
+    }
+    return { at: now + R, scheduled: false };
+  }
+
+  function arm(at, scheduled, repair) {
+    clearTimeout(timer);
+    var now = Date.now(), delay = Math.max(0, at - now);
+    timerAt = at;
+    timerWall = now + delay;
+    timerMono = performance.now() + delay;
+    timerScheduled = scheduled;
+    timerRepair = repair;
+    timer = setTimeout(fire, clampDelay(delay));
+  }
+  // An answer counts only while its fetch is cur: one abandoned by
+  // restore() or pageshow may still answer, and must not.
+  function finish(f) {
+    if (cur !== f) {
       return;
     }
-    var xhttp = new XMLHttpRequest();
+    cur = null;
+    if (pageTimedOut) {
+      return;
+    }
+    var next = nextFetch(f, f.stamp);
+    arm(next.at, next.scheduled, false);
+  }
+  function abandon() {
+    var f = cur;
+    cur = null;
+    if (f !== null) {
+      try {
+        f.xhr.abort();
+      } catch (e) {
+        console.log(e);
+      }
+    }
+  }
+  // The chain's repair, after any outside event.  A fetch in flight twice
+  // its timeout has lost its callback.
+  function restore() {
+    if (!started || pageTimedOut || timer !== null) {
+      return;
+    }
+    if (cur !== null) {
+      if (performance.now() - cur.sentMono <= 2 * FETCH_TIMEOUT) {
+        return;
+      }
+      abandon();
+    }
+    var now = Date.now(), next = { at: now };
+    if (poll.state === 'sync' && poll.due > now) {
+      next = schedule(poll.due, now, performance.now(), false);
+    }
+    arm(next.at, false, true);
+  }
+  function kick() {
+    if (!started || pageTimedOut) {
+      return;
+    }
+    var restarted = false;
+    if (poll.state === 'learn' && poll.suspended && document.hidden !== true) {
+      poll.suspended = false;
+      clearBurst(performance.now());
+      restarted = true;
+    }
+    restore();
+    if (timer !== null && (timerAt <= Date.now() || poll.state === 'free' || restarted)) {
+      arm(Date.now(), false, true);
+    }
+  }
+
+  function fire() {
+    timer = null;
+    var wall = Date.now(), mono = performance.now();
+    var f = {
+      xhr: new XMLHttpRequest(), stamp: null,
+      sentWall: wall, sentMono: mono,
+      scheduled: timerScheduled, repair: timerRepair,
+      onTime: Math.abs(mono - timerMono) <= ON_TIME && Math.abs(wall - timerWall) <= ON_TIME
+    };
+    var xhttp = f.xhr;
+    cur = f;
     // Under the default two-second poll, so a hung request fails before
-    // the next one starts rather than piling up behind it.  At a faster
-    // refresh_rate two may overlap; either answer is current enough.
-    xhttp.timeout = 1800;
+    // the next is due.
+    xhttp.timeout = FETCH_TIMEOUT;
     xhttp.onload = function() {
-      if (pageTimedOut) {
+      if (cur !== f || pageTimedOut) {
         return;
       }
       if (this.status < 200 || this.status >= 300) {
@@ -400,14 +694,19 @@
       }
       if (dateTime === null || dateTime === '' || isNaN(Number(dateTime))) {
         age = NaN;
+      } else {
+        f.stamp = Math.round(Number(dateTime) * 1000);
       }
       lastResult = result;
       lastGoodAge = age;
       lastSuccessAt = performance.now();
       repaint();
     };
-    xhttp.onerror = function() { if (!pageTimedOut) { markFailed(); } };
-    xhttp.ontimeout = function() { if (!pageTimedOut) { markFailed(); } };
+    xhttp.onerror = function() { if (cur === f && !pageTimedOut) { markFailed(); } };
+    xhttp.ontimeout = function() { if (cur === f && !pageTimedOut) { markFailed(); } };
+    // After load, error, timeout and abort alike: the one place an answer
+    // moves the schedule.
+    xhttp.onloadend = function() { finish(f); };
     try {
       var url = WB.url;
       url += (url.indexOf('?') === -1 ? '?' : '&') + '_=' + (cacheBuster++);
@@ -418,9 +717,39 @@
       xhttp.send();
     } catch (e) {
       console.log(e);
-      markFailed("BAD URL");
+      if (!pageTimedOut) {
+        markFailed("BAD URL");
+      }
+      finish(f);
     }
   }
+
+  // The heartbeat: the age keeps counting on an expired page, and a lost
+  // callback is found within a beat or two of twice the timeout.
+  function heartbeat() {
+    if (pageTimedOut) {
+      repaint();
+    } else {
+      restore();
+    }
+  }
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden === true) {
+      if (poll.state === 'learn') {
+        suspendLearn();
+      }
+    } else {
+      kick();
+    }
+  });
+  // From the back-forward cache, a request frozen with the page may never
+  // answer.
+  window.addEventListener('pageshow', function (e) {
+    if (e.persisted && started) {
+      abandon();
+    }
+    kick();
+  });
 
   // Armed at DOMContentLoaded, not window load: the load event waits for
   // every subresource, and an analytics script that never finishes
@@ -429,9 +758,11 @@
     started = true;
     setPageExpirationTimer();
     repaint();
-    setInterval(updateCurrent, clampDelay(Math.max(refresh_rate, 1) * 1000));
-    updateCurrent();
+    setInterval(heartbeat, clampDelay(freeMs));
+    toLearn(performance.now());
+    arm(Date.now(), false, false);
   }
+
   if (document.readyState === 'loading') {
     document.addEventListener('DOMContentLoaded', startUpdating);
   } else {
