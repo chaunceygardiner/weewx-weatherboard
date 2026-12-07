@@ -1,6 +1,6 @@
 # weewx-weatherboard change history
 
-## 5.4 (in progress)
+## 5.4 12/06/2026
 - The boards no longer skip a loop record now and then, which made the
   clock jump.  They fetch each record just after LoopData writes it,
   rather than every refresh_rate seconds; a station whose records do not
